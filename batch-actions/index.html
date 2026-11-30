@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Batch Inventory Actions v3.5</title>
+<title>Batch Inventory Actions v3.5.4</title>
 <script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;padding:18px;color:#252631}
@@ -448,7 +448,7 @@ function existing(f,c){const o={};for(const [k,v] of Object.entries(f))if(c.has(
 // Never copy Grist-generated, formula, or internal helper fields into new records.
 function isInternalMetadataField(key){
  const k=normName(key);
- return k==='id'||k==='item'||k==='manualsort'||k.startsWith('gristhelper')||
+ return k==='id'||k==='item'||k==='itemid'||k==='itemname'||k==='manualsort'||k.startsWith('gristhelper')||
         k.startsWith('itemitem')||k==='createdat'||k==='updatedat'||
         k==='createddate'||k==='modifieddate'||k==='lastmodified';
 }
@@ -474,11 +474,12 @@ function childNameFor(p,i){
  const mode=document.getElementById('nameMode').value;
  const start=Number(document.getElementById('startNumber').value);
  const number=start+i-1;
- const destType=document.getElementById('derivedType').value||p.ItemType||'';
+ const typeSelect=document.getElementById('derivedType');
+ const destType=(typeSelect.disabled?p.ItemType:typeSelect.value)||p.ItemType||'';
  const template=mode==='template'?document.getElementById('nameTemplate').value:
    mode==='override'?document.getElementById('childName').value:
    '{parent_name} '+document.getElementById('childSuffix').value;
- return template.replace(/\\{(parent_name|parent_id|n|itemtype)\\}/g,(_,key)=>({
+ return template.replace(/\{(parent_name|parent_id|n|itemtype)\}/g,(_,key)=>({
    parent_name:String(p.ItemName||primaryLabel(p)).trim(),
    parent_id:String(primaryLabel(p)),
    n:String(number),
