@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Batch Inventory Actions v3.5.4</title>
+<title>Batch Inventory Actions v3.6</title>
 <script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;padding:18px;color:#252631}
@@ -59,6 +59,7 @@ select,input{padding:7px;border:1px solid #cfd3da;border-radius:7px}
 <div class="actions">
 <button id="usedBtn" class="primary">MARK USED</button>
 <button id="discardBtn" class="danger">DISCARD</button>
+<button id="relocateBatchBtn" class="secondary">RELOCATE</button>
 <button id="aliquotBtn" class="secondary">CREATE DERIVED ITEMS</button>
 </div>
 
@@ -66,6 +67,7 @@ select,input{padding:7px;border:1px solid #cfd3da;border-radius:7px}
 <button id="exportBtn" class="secondary">REAGENTS / SAMPLES USED TODAY</button>
 </div>
 
+<div id="relocatePanel" class="panel" style="display:none"><b>Batch relocation</b><select id="relocateDestination"></select><button id="relocateConfirm" class="primary">PREVIEW AND MOVE</button></div>
 <div id="exportPanel" class="panel">
 <div><b>Metadata table for ELN</b></div>
 <div class="small" style="margin:6px 0 10px">Core Inventory fields plus the union of configured subtype metadata fields. Location references are dereferenced to both LocationID and full path.</div>
@@ -663,6 +665,32 @@ function downloadCsv(){
  show('CSV downloaded.','ok');
 }
 
+
+function relocationPlan(ids,target,lt,it){
+ const rows=t=>t.id.map((id,i)=>Object.fromEntries([['id',Number(id)],...Object.entries(t).filter(([k,v])=>k!=='id'&&Array.isArray(v)).map(([k,v])=>[k,v[i]])]));
+ const locations=rows(lt), items=rows(it), byId=new Map(locations.map(r=>[r.id,r]));
+ const active=r=>r&&(!('Active' in r)||[true,1,'true','yes','1'].includes(typeof r.Active==='string'?r.Active.toLowerCase():r.Active));
+ const dest=byId.get(target); let p=dest,seen=new Set();
+ if(!dest)throw Error('Destination not found');
+ while(p){if(!active(p)||seen.has(p.id))throw Error('Inactive or invalid destination path');seen.add(p.id);const parent=refNum(p.ParentLocationID);p=parent?byId.get(parent):null;if(parent&&!p)throw Error('Missing destination ancestor');}
+ const moving=[...new Set(ids.map(Number))].map(id=>items.find(r=>r.id===id));
+ if(moving.some(r=>!r||norm(r.Status)!=='active'))throw Error('All selected items must be active');
+ const occupied=new Set([...locations.filter(r=>active(r)&&refNum(r.ParentLocationID)===target),...items.filter(r=>norm(r.Status)==='active'&&refNum(r.LocationID)===target)].map(r=>Number(r.Position)).filter(n=>Number.isInteger(n)&&n>0));
+ const rr=Number(dest.Rows),cc=Number(dest.Columns),cap=Number.isInteger(rr)&&rr>0&&Number.isInteger(cc)&&cc>0?rr*cc:Infinity;
+ const plan=[];let n=1;for(const r of moving){if(refNum(r.LocationID)===target)continue;while(occupied.has(n))n++;if(n>cap)throw Error('Not enough free positions. No items moved.');occupied.add(n);plan.push({r,pos:n++});}
+ const label=r=>r?.Description||r?.LocationID||'Unknown';
+ return {plan,actions:plan.flatMap(({r,pos})=>[['UpdateRecord','Inventory',r.id,{LocationID:target,Position:pos}],['AddRecord','Events',null,{Item:r.id,EventType:'Relocated',Notes:`Relocated from ${label(byId.get(refNum(r.LocationID)))} position ${r.Position||'blank'} to ${label(dest)} position ${pos}`}]]),preview:plan.map(({r,pos})=>`${r.ItemID||r.id} · ${r.ItemName||''} → ${pos}`).join('\n')};
+}
+async function executeRelocation(ids,target,table){
+ const fetchPlan=async()=>relocationPlan(ids,target,...await Promise.all([grist.docApi.fetchTable(table),grist.docApi.fetchTable('Inventory')]));
+ const first=await fetchPlan();if(!first.plan.length)return 0;
+ if(!confirm(`Move ${first.plan.length} item(s) to the selected destination?\n\n${first.preview}`))return 0;
+ const fresh=await fetchPlan();if(JSON.stringify(first.actions)!==JSON.stringify(fresh.actions))throw Error('Inventory changed. Please retry.');
+ await grist.docApi.applyUserActions(fresh.actions);return fresh.plan.length;
+}
+let relocationBusy=false;
+document.getElementById('relocateBatchBtn').onclick=async()=>{try{await loadLocations();const s=document.getElementById('relocateDestination');s.replaceChildren(new Option('Select destination',''));for(const r of [...locationById.values()].sort((a,b)=>String(a.Description||a.LocationID).localeCompare(String(b.Description||b.LocationID))))s.add(new Option(`${r.LocationID} · ${r.Description||r.Name}`,r.rowId));document.getElementById('relocatePanel').style.display='block';}catch(e){show(e.message,'err')}};
+document.getElementById('relocateConfirm').onclick=async()=>{if(relocationBusy)return;const target=Number(document.getElementById('relocateDestination').value),ids=selectedRows().map(r=>r.id);if(!target||!ids.length||resolutions.some(r=>!r.selected))return show('Select a destination and resolve every input first.','warn');relocationBusy=true;try{const n=await executeRelocation(ids,target,locationTableId);if(n){await loadInventory();resolveAll();show(`${n} items relocated.`,'ok');}}catch(e){show('Relocation failed: '+e.message,'err')}finally{relocationBusy=false}};
 document.getElementById('resolveBtn').onclick=resolveAll;
 document.getElementById('clearBtn').onclick=()=>{document.getElementById('input').value='';resolutions=[];render();hide()};
 document.getElementById('usedBtn').onclick=()=>lifecycle('Used','Used');
