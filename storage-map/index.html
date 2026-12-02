@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Unified Storage Map v5.2</title>
+<title>Unified Storage Map v5.3</title>
 <script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
 <style>
 :root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#252631}
@@ -33,6 +33,7 @@ h2{margin:0 0 4px}.sub,.meta,.note{color:#6d7078;font-size:.82rem}
 .modal h3{margin:0 0 5px}.modalrow{display:flex;gap:8px;margin:12px 0}.modalrow input{flex:1}.tabs{display:flex;gap:6px;margin-top:12px}.tab.active{background:#16b378;color:white}
 .picklist{border:1px solid #ddd;border-radius:9px;max-height:360px;overflow:auto}.pick{padding:10px;border-bottom:1px solid #eee;cursor:pointer}.pick:hover{background:#f4f7f9}.pick:last-child{border-bottom:0}.picktitle{font-weight:700}.pickmeta{font-size:.76rem;color:#6d7078;margin-top:2px}.actions{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}.actions button{border:0;border-radius:8px;padding:9px 12px;font-weight:700;cursor:pointer}.cancel{background:#eef1f4}.primary{background:#16b378;color:#fff}
 @media(max-width:650px){.top,.header{flex-direction:column}.results{right:0}}
+.tile.batch-selected{outline:3px solid #168b62;outline-offset:-3px;background:#e0f5e9!important}
 </style>
 </head>
 <body>
@@ -56,7 +57,7 @@ h2{margin:0 0 4px}.sub,.meta,.note{color:#6d7078;font-size:.82rem}
     <span><i class="dot locdot"></i>Location</span><span><i class="dot itemdot"></i>Active item</span>
     <span><i class="dot matchdot"></i>Branch to match</span><span><i class="dot invaliddot"></i>Invalid stored position</span>
   </div>
-  <div class="note">Click an empty slot to place an existing item/location there. Dragging onto an occupied slot swaps positions. Dragging never moves an item inside a location.</div>
+  <div class="note">Click an empty slot to place an existing item/location there. Dragging onto an occupied slot swaps positions. Select items by clicking their tiles, then drag a selected tile onto an ancestor breadcrumb to move the selection. Group drops onto grid slots are disabled.</div>
 </div>
 
 <div id="backdrop" class="backdrop">
@@ -247,11 +248,38 @@ function assign(objects,slots){
 }
 function occupied(targetId,exclude=null){const m=new Map();for(const r of locKids(targetId)){if(exclude==='location:'+r.id)continue;const p=Number(r.Position);if(Number.isInteger(p)&&p>0)m.set(p,{kind:'location',r})}for(const r of activeItems(targetId)){if(exclude==='item:'+r.id)continue;const p=Number(r.Position);if(Number.isInteger(p)&&p>0)m.set(p,{kind:'item',r})}return m}
 
-function renderCrumbs(){const e=document.getElementById('crumbs'),chain=ancestors(currentId);e.innerHTML='<button class="crumb" data-root="1">Root</button>'+chain.map(r=>`<span class="sep">›</span><button class="crumb" data-id="${r.id}">${esc(locLabel(r))}</button>`).join('');e.querySelector('[data-root]').onclick=()=>{currentId=null;render()};e.querySelectorAll('[data-id]').forEach(b=>{const id=Number(b.dataset.id);b.onclick=async()=>{currentId=id;render();await syncLoc(id)}})}
+
+function relocationPlan(ids,target,lt,it){
+ const rows=t=>t.id.map((id,i)=>Object.fromEntries([['id',Number(id)],...Object.entries(t).filter(([k,v])=>k!=='id'&&Array.isArray(v)).map(([k,v])=>[k,v[i]])]));
+ const locations=rows(lt), items=rows(it), byId=new Map(locations.map(r=>[r.id,r]));
+ const active=r=>r&&(!('Active' in r)||[true,1,'true','yes','1'].includes(typeof r.Active==='string'?r.Active.toLowerCase():r.Active));
+ const dest=byId.get(target); let p=dest,seen=new Set();
+ if(!dest)throw Error('Destination not found');
+ while(p){if(!active(p)||seen.has(p.id))throw Error('Inactive or invalid destination path');seen.add(p.id);const parent=refNum(p.ParentLocationID);p=parent?byId.get(parent):null;if(parent&&!p)throw Error('Missing destination ancestor');}
+ const moving=[...new Set(ids.map(Number))].map(id=>items.find(r=>r.id===id));
+ if(moving.some(r=>!r||norm(r.Status)!=='active'))throw Error('All selected items must be active');
+ const occupied=new Set([...locations.filter(r=>active(r)&&refNum(r.ParentLocationID)===target),...items.filter(r=>norm(r.Status)==='active'&&refNum(r.LocationID)===target)].map(r=>Number(r.Position)).filter(n=>Number.isInteger(n)&&n>0));
+ const rr=Number(dest.Rows),cc=Number(dest.Columns),cap=Number.isInteger(rr)&&rr>0&&Number.isInteger(cc)&&cc>0?rr*cc:Infinity;
+ const plan=[];let n=1;for(const r of moving){if(refNum(r.LocationID)===target)continue;while(occupied.has(n))n++;if(n>cap)throw Error('Not enough free positions. No items moved.');occupied.add(n);plan.push({r,pos:n++});}
+ const label=r=>r?.Description||r?.LocationID||'Unknown';
+ return {plan,actions:plan.flatMap(({r,pos})=>[['UpdateRecord','Inventory',r.id,{LocationID:target,Position:pos}],['AddRecord','Events',null,{Item:r.id,EventType:'Relocated',Notes:`Relocated from ${label(byId.get(refNum(r.LocationID)))} position ${r.Position||'blank'} to ${label(dest)} position ${pos}`}]]),preview:plan.map(({r,pos})=>`${r.ItemID||r.id} · ${r.ItemName||''} → ${pos}`).join('\n')};
+}
+async function executeRelocation(ids,target,table){
+ const fetchPlan=async()=>relocationPlan(ids,target,...await Promise.all([grist.docApi.fetchTable(table),grist.docApi.fetchTable('Inventory')]));
+ const first=await fetchPlan();if(!first.plan.length)return 0;
+ if(!confirm(`Move ${first.plan.length} item(s) to the selected destination?\n\n${first.preview}`))return 0;
+ const fresh=await fetchPlan();if(JSON.stringify(first.actions)!==JSON.stringify(fresh.actions))throw Error('Inventory changed. Please retry.');
+ await grist.docApi.applyUserActions(fresh.actions);return fresh.plan.length;
+}
+let selectedItems=new Set(),selectionLocation=null,relocationBusy=false;
+function resetSelectionForLocation(){if(selectionLocation!==currentId){selectedItems.clear();selectionLocation=currentId;}}
+async function breadcrumbDrop(e,id){e.preventDefault();e.stopPropagation();if(relocationBusy)return;try{const d=JSON.parse(e.dataTransfer.getData('text/plain'));if(d.kind!=='item'||d.parent!==currentId||id===currentId)return;relocationBusy=true;const n=await executeRelocation(d.ids||[d.id],id,locTable);if(n){selectedItems.clear();await load();show(`${n} items relocated.`,'ok');}}catch(err){show('Relocation failed: '+err.message,'err')}finally{relocationBusy=false}}
+function renderCrumbs(){const e=document.getElementById('crumbs'),chain=ancestors(currentId);e.innerHTML='<button class="crumb" data-root="1">Root</button>'+chain.map(r=>`<span class="sep">›</span><button class="crumb" data-id="${r.id}">${esc(locLabel(r))}</button>`).join('');e.querySelector('[data-root]').onclick=()=>{currentId=null;render()};e.querySelectorAll('[data-id]').forEach(b=>{const id=Number(b.dataset.id);b.onclick=async()=>{currentId=id;render();await syncLoc(id)};if(id!==currentId){b.ondragover=e=>{e.preventDefault();b.classList.add("drop-target")};b.ondragleave=()=>b.classList.remove("drop-target");b.ondrop=e=>{b.classList.remove("drop-target");breadcrumbDrop(e,id)}}})}
 function renderHeader(){const e=document.getElementById('header');if(currentId==null){e.innerHTML='<div class="header"><div><div class="name">Top-level locations</div><div class="meta">Search results are listed under the search field. Click a result to navigate directly.</div></div></div>';return}const r=locById.get(Number(currentId)),bad=invalidObjectsAt(currentId);e.innerHTML=`<div class="header"><div><div class="name">${esc(locLabel(r))}</div><div class="meta">${esc(r.Type||'Location')} · ${esc(r.LocationID||'')}<br>${esc(r.Description||'')}</div></div><div class="meta">${locKids(r.id).length} child locations · ${activeItems(r.id).length} active items${bad.length?` · <b>${bad.length} invalid positions</b>`:''}</div></div>`}
 function tileHtml(o){if(o.kind==='location'){const r=o.data,b=branchCount(r.id);return `<div class="type">${esc(r.Type||'Location')}</div><div class="tname">${esc(locLabel(r))}</div><div class="tid">${esc(r.LocationID||'')}</div><div class="count">${locKids(r.id).length} locations · ${activeItems(r.id).length} items${b?` · ${b} matches below`:''}</div>`}const r=o.data;return `<div class="type">${esc(r.ItemType||'Inventory Item')}</div><div class="tname">${esc(itemLabel(r))}</div><div class="tid">${esc(r.ItemID||'')}</div><div class="count">${esc(r.Status||'')}</div>`}
 
 function renderGrid(){
+  resetSelectionForLocation();
   const g=document.getElementById('grid'),objects=objs(),sp=spec(),assigned=assign(objects,sp.slots),pos=assigned.positions,occ=new Map();
   for(const o of objects){const p=pos.get(`${o.kind}:${o.id}`);if(p!=null)occ.set(p,o)}
   g.style.gridTemplateColumns=`repeat(${sp.cols},minmax(0,1fr))`;g.innerHTML='';
@@ -261,7 +289,8 @@ function renderGrid(){
       const t=document.createElement('button'),key=`${o.kind}:${o.id}`,exact=o.kind==='location'?locMatches.has(Number(o.id)):itemMatches.has(Number(o.id)),path=o.kind==='location'&&branchCount(o.id)>0;
       t.className=`tile ${o.kind}`+(exact?' exactmatch':(!exact&&path?' pathmatch':''));t.draggable=true;t.innerHTML=tileHtml(o);
       if(o.kind==='location'){t.onclick=async()=>{currentId=Number(o.id);render();await syncLoc(currentId)};t.ondragover=e=>{e.preventDefault();e.stopPropagation()};t.ondrop=async e=>{e.preventDefault();e.stopPropagation();const d=JSON.parse(e.dataTransfer.getData('text/plain'));await swap(d,o,p)}}
-      t.ondragstart=e=>e.dataTransfer.setData('text/plain',JSON.stringify({kind:o.kind,id:o.id,from:p,parent:currentId}));slot.appendChild(t);
+      if(o.kind==='item'){const id=Number(o.id);t.classList.toggle('batch-selected',selectedItems.has(id));t.setAttribute('aria-pressed',String(selectedItems.has(id)));t.onclick=e=>{e.stopPropagation();if(selectedItems.has(id))selectedItems.delete(id);else selectedItems.add(id);renderGrid()};}
+      t.ondragstart=e=>{const ids=o.kind==='item'&&selectedItems.has(Number(o.id))?[...selectedItems]:[Number(o.id)];e.dataTransfer.setData('text/plain',JSON.stringify({kind:o.kind,id:o.id,ids,from:p,parent:currentId}));};slot.appendChild(t);
     } else {
       const h=document.createElement('div');h.className='emptyhint';h.textContent='+ Add existing';slot.appendChild(h);slot.onclick=()=>openAddExisting(p);
     }
@@ -282,8 +311,8 @@ function renderGrid(){
 
 function existingEventFields(fields){const o={};for(const [k,v] of Object.entries(fields))if(eventCols.has(k)&&v!==undefined&&v!==null)o[k]=v;return o}
 async function logEvent(fields){if(!eventCols.size)return;const f=existingEventFields(fields);if(Object.keys(f).length)await grist.getTable(EVENTS).create({fields:f})}
-async function moveEmpty(d,to){if(currentId==null&&d.kind==='item')return;const cap=capacity(currentId);if(cap&&to>cap)return show(`Position ${to} exceeds capacity ${cap}.`,'err');try{if(d.kind==='location')await relocateLocation(Number(d.id),currentId,to,false);else await relocateItem(Number(d.id),currentId,to,false);await load()}catch(e){show('Move failed: '+(e.message||e),'err')}}
-async function swap(d,target,to){if(d.kind==='item'&&target.kind==='location')return relocateItem(Number(d.id),Number(target.id),null);if(Number(d.from)===Number(to))return;try{await grist.docApi.applyUserActions([['UpdateRecord',d.kind==='location'?locTable:INV,Number(d.id),{Position:Number(to)}],['UpdateRecord',target.kind==='location'?locTable:INV,Number(target.id),{Position:Number(d.from)}]]);if(d.kind==='item')await logEvent({Item:Number(d.id),EventType:'Relocated',Notes:`Position changed from ${d.from} to ${to} within ${locById.get(currentId)?.Description||locLabel(locById.get(currentId))}`});if(target.kind==='item')await logEvent({Item:Number(target.id),EventType:'Relocated',Notes:`Position changed from ${to} to ${d.from} within ${locById.get(currentId)?.Description||locLabel(locById.get(currentId))}`});show('Positions swapped.','ok');await load()}catch(e){show('Swap failed: '+(e.message||e),'err')}}
+async function moveEmpty(d,to){if(d.ids?.length>1)return show("Drop selected groups onto a breadcrumb.","warn");if(currentId==null&&d.kind==='item')return;const cap=capacity(currentId);if(cap&&to>cap)return show(`Position ${to} exceeds capacity ${cap}.`,'err');try{if(d.kind==='location')await relocateLocation(Number(d.id),currentId,to,false);else await relocateItem(Number(d.id),currentId,to,false);await load()}catch(e){show('Move failed: '+(e.message||e),'err')}}
+async function swap(d,target,to){if(d.ids?.length>1)return show("Drop selected groups onto a breadcrumb.","warn");if(d.kind==='item'&&target.kind==='location')return relocateItem(Number(d.id),Number(target.id),null);if(Number(d.from)===Number(to))return;try{await grist.docApi.applyUserActions([['UpdateRecord',d.kind==='location'?locTable:INV,Number(d.id),{Position:Number(to)}],['UpdateRecord',target.kind==='location'?locTable:INV,Number(target.id),{Position:Number(d.from)}]]);if(d.kind==='item')await logEvent({Item:Number(d.id),EventType:'Relocated',Notes:`Position changed from ${d.from} to ${to} within ${locById.get(currentId)?.Description||locLabel(locById.get(currentId))}`});if(target.kind==='item')await logEvent({Item:Number(target.id),EventType:'Relocated',Notes:`Position changed from ${to} to ${d.from} within ${locById.get(currentId)?.Description||locLabel(locById.get(currentId))}`});show('Positions swapped.','ok');await load()}catch(e){show('Swap failed: '+(e.message||e),'err')}}
 async function relocateItem(itemId,targetId,pos=null,ask=true){
   const item=itemById.get(itemId),target=locById.get(Number(targetId));if(!item||!target)return;if(!locIsActive(target))return show('That destination location is inactive.','err');
   const oldLoc=locById.get(Number(item.locationRef)),oldPos=item.Position,occ=occupied(targetId,`item:${itemId}`),cap=capacity(targetId);
